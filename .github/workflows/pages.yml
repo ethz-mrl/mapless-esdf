@@ -1,0 +1,116 @@
+name: Deploy project page
+
+# The project page lives in the private repository ethz-mrl/mapless-esdf-website.
+# This workflow publishes it at https://ethz-mrl.github.io/mapless-esdf, an
+# address that belongs to the public repository, so the page files never enter
+# this repository's history. Run it from the Actions tab after changing the page.
+# It reads the website repository through a read-only deploy key whose private
+# half is stored as the secret WEBSITE_DEPLOY_KEY.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'ethz-mrl/mapless-esdf'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ethz-mrl/mapless-esdf-website
+          ssh-key: ${{ secrets.WEBSITE_DEPLOY_KEY }}
+      # The page carries the name of its build (website commit, run and attempt),
+      # so that the last step can check which build the site serves.
+      - id: build
+        run: |
+          name="$(git rev-parse HEAD)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "$name" > deploy-version.txt
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      # This step does what actions/deploy-pages does, with the artifact id that
+      # the upload step returns. deploy-pages looks the artifact up by name in a
+      # listing that can lag behind the upload by up to a minute, and then fails
+      # with "No artifacts named github-pages were found" (actions/deploy-pages#451).
+      # The build version has to be this repository's commit, because the API
+      # answers 404 to any other string (actions/deploy-pages#383).
+      - id: deployment
+        uses: actions/github-script@v7
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        with:
+          script: |
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const deployments = '/repos/{owner}/{repo}/pages/deployments';
+
+            // A 404 right after the upload can mean that Pages does not see the
+            // artifact yet, so the request is repeated for about two minutes.
+            let created;
+            for (let attempt = 1; !created; attempt++) {
+              try {
+                ({ data: created } = await github.request(`POST ${deployments}`, {
+                  ...context.repo,
+                  artifact_id: Number(process.env.ARTIFACT_ID),
+                  pages_build_version: context.sha,
+                  oidc_token: await core.getIDToken(),
+                }));
+              } catch (error) {
+                if (error.status !== 404 || attempt === 10) throw error;
+                core.info(`Attempt ${attempt} was answered with 404, next attempt in 15 s`);
+                await sleep(15000);
+              }
+            }
+            core.setOutput('page_url', created.page_url);
+            const id = created.id || created.status_url.split('/').pop();
+            core.info(`Created deployment ${id} of artifact ${process.env.ARTIFACT_ID}`);
+
+            const failed = ['deployment_failed', 'deployment_perms_error', 'deployment_content_failed',
+                            'deployment_cancelled', 'deployment_lost'];
+            const deadline = Date.now() + 10 * 60 * 1000;
+            let errors = 0;
+            while (Date.now() < deadline) {
+              await sleep(5000);
+              let status;
+              try {
+                ({ data: { status } } = await github.request(`GET ${deployments}/{id}`, { ...context.repo, id }));
+              } catch (error) {
+                if (++errors > 10) throw error;
+                core.info(`The status request failed with ${error.status}, asking again`);
+                continue;
+              }
+              core.info(`Status: ${status}`);
+              if (status === 'succeed') return;
+              if (failed.includes(status)) return core.setFailed(`Deployment ended with status ${status}`);
+            }
+            core.setFailed('Deployment did not finish within 10 minutes');
+      # A deployment can report success while the site keeps serving the previous
+      # build, so the run passes only once the site returns this build's name.
+      - name: Check that the site serves this build
+        env:
+          BUILD: ${{ steps.build.outputs.name }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          url="${PAGE_URL:-https://ethz-mrl.github.io/mapless-esdf/}"
+          url="${url%/}/deploy-version.txt?build=$BUILD"
+          for _ in $(seq 60); do
+            served="$(curl -fsS "$url" || true)"
+            if [ "$served" = "$BUILD" ]; then
+              echo "The site serves build $BUILD"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::After 5 minutes the site serves '$served' and not build $BUILD"
+          exit 1
